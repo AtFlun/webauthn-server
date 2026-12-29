@@ -21,7 +21,7 @@ const assertCertNotRevoked = async certificate => {
 }, assertCertIsWithinValidTimeWindow = (notBefore, notAfter) => {
     const now = new Date(Date.now());
     if (notBefore > now || notAfter < now) throw new Error('证书尚未生效或已过期');
-}, assertIssuerIsValidCA = issuerCert => {
+}, assertIssuerIsValidCA = (issuerCert, remainingDepth) => {
     let parsed;
     try {
         parsed = AsnParser.parse(issuerCert.rawData, Certificate);
@@ -29,10 +29,14 @@ const assertCertNotRevoked = async certificate => {
         throw new InvalidSubjectAndIssuer();
     }
     const tbs = parsed.tbsCertificate;
-    let ca = false, keyCertSign = false;
+    let ca = false, keyCertSign = false, pathLen = null;
     if (tbs.extensions) {
         for (const ext of tbs.extensions) {
-            if (ext.extnID === id_ce_basicConstraints) ca = !!AsnParser.parse(ext.extnValue, BasicConstraints).cA;
+            if (ext.extnID === id_ce_basicConstraints) {
+                const _bc = AsnParser.parse(ext.extnValue, BasicConstraints);
+                ca = !!_bc.cA;
+                if (_bc.pathLenConstraint !== undefined && _bc.pathLenConstraint !== null) pathLen = _bc.pathLenConstraint;
+            }
             else if (ext.extnID === id_ce_keyUsage) {
                 const ku = AsnParser.parse(ext.extnValue, KeyUsage);
                 keyCertSign = !!ku && (ku.keyCertSign === true || JSON.stringify(ku).includes('keyCertSign'));
@@ -40,8 +44,9 @@ const assertCertNotRevoked = async certificate => {
         }
     }
     if (!ca || !keyCertSign) throw new Error('颁发者不是合法 CA(需 cA=true 且 keyCertSign)');
+    if (pathLen !== null && typeof remainingDepth === 'number' && remainingDepth >
+        pathLen) throw new Error('证书链超出 pathLenConstraint 限制');
 }, isSelfSigned = cert => cert.subject === cert.issuer;
-
 /**
  * 遍历 PEM 证书数组,确保它们形成正确的证书链
  * - 校验规则:每个颁发者必须是合法 CA(cA=true 且 keyCertSign),签名链必须链到配置的信任锚;
@@ -104,7 +109,7 @@ const validateCertificatePath = async (x5cCertsPEM, trustAnchorsPEM = []) => {
 
             for (let i = 0; i < chainCerts.length - 1; i++) {
                 const subject = chainCerts[i], issuer = chainCerts[i + 1];
-                assertIssuerIsValidCA(issuer);
+                assertIssuerIsValidCA(issuer, i);
                 const ok = await subject.verify({ publicKey: issuer.publicKey, signatureOnly: true }, WebCrypto);
                 if (!ok) throw new InvalidSubjectAndIssuer();
             }
