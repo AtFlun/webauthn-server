@@ -1,10 +1,12 @@
+import { AsnParser } from '@peculiar/asn1-schema';
+import { BasicConstraints, Certificate, KeyUsage, id_ce_basicConstraints, id_ce_keyUsage } from '@peculiar/asn1-x509';
 import { X509Certificate } from '@peculiar/x509';
 import { getWebCrypto } from './iso/getWebCrypto.js';
 import { isCertRevoked } from './isCertRevoked.js';
 
 /**
- * 当证书链中某一证书的颁发者无法为下一证书签名,或根证书不自签名时抛出的内部错误;
- * - 查看定义:@see {@link InvalidSubjectAndIssuer}
+ * 证书链中颁发者无法为下一证书签名或根证书非自签名时抛出的内部错误
+ * >查看定义:@see {@link InvalidSubjectAndIssuer}
  * @extends {Error}
  */
 class InvalidSubjectAndIssuer extends Error {
@@ -13,50 +15,61 @@ class InvalidSubjectAndIssuer extends Error {
         super(message), this.name = 'InvalidSubjectAndIssuer';
     }
 }
-
-/**
- * 检查证书是否已被吊销,若已吊销则抛出错误
- * @param {X509Certificate} certificate
- */
 const assertCertNotRevoked = async certificate => {
-    const subjectCertRevoked = await isCertRevoked(certificate);
-    if (subjectCertRevoked) throw new Error('证书路径中发现已被吊销的证书');
-};
-
-/**
- * 要求证书的当前时间处于其 notBefore 和 notAfter 的有效时间窗口内
- * @param {Date} certNotBefore
- * @param {Date} certNotAfter
- */
-const assertCertIsWithinValidTimeWindow = (certNotBefore, certNotAfter) => {
+    const revoked = await isCertRevoked(certificate);
+    if (revoked) throw new Error('证书路径中发现已被吊销的证书');
+}, assertCertIsWithinValidTimeWindow = (notBefore, notAfter) => {
     const now = new Date(Date.now());
-    if (certNotBefore > now || certNotAfter < now) throw new Error('证书尚未生效或已过期');
-};
+    if (notBefore > now || notAfter < now) throw new Error('证书尚未生效或已过期');
+}, assertIssuerIsValidCA = issuerCert => {
+    let parsed;
+    try {
+        parsed = AsnParser.parse(issuerCert.rawData, Certificate);
+    } catch (_err) {
+        throw new InvalidSubjectAndIssuer();
+    }
+    const tbs = parsed.tbsCertificate;
+    let ca = false, keyCertSign = false;
+    if (tbs.extensions) {
+        for (const ext of tbs.extensions) {
+            if (ext.extnID === id_ce_basicConstraints) ca = !!AsnParser.parse(ext.extnValue, BasicConstraints).cA;
+            else if (ext.extnID === id_ce_keyUsage) {
+                const ku = AsnParser.parse(ext.extnValue, KeyUsage);
+                keyCertSign = !!ku && (ku.keyCertSign === true || JSON.stringify(ku).includes('keyCertSign'));
+            }
+        }
+    }
+    if (!ca || !keyCertSign) throw new Error('颁发者不是合法 CA(需 cA=true 且 keyCertSign)');
+}, isSelfSigned = cert => cert.subject === cert.issuer;
 
 /**
  * 遍历 PEM 证书数组,确保它们形成正确的证书链
- * - 查看定义:@see {@link validateCertificatePath}
+ * - 校验规则:每个颁发者必须是合法 CA(cA=true 且 keyCertSign),签名链必须链到配置的信任锚;
+ * >查看定义:@see {@link validateCertificatePath}
  *
  * @param {string[]} x5cCertsPEM - 待验证的 X.509 证书链(PEM 格式),通常是 `x5c.map(convertASN1toPEM)` 的结果
  * @param {string[]} [trustAnchorsPEM=[]] - 信任锚证书列表(PEM 格式),用于验证 x5c 证书链的根信任
  * @returns {Promise<boolean>} 当证书路径验证成功时返回 true,否则抛出错误
  */
 const validateCertificatePath = async (x5cCertsPEM, trustAnchorsPEM = []) => {
-    if (trustAnchorsPEM.length === 0) return true; // 没有提供信任锚,跳过路径验证
+    if (trustAnchorsPEM.length === 0) return true;
 
-    const WebCrypto = await getWebCrypto(),
-        x5cCertsParsed = x5cCertsPEM.map((certPEM) => new X509Certificate(certPEM)); // 解析 x5c 证书
+    const WebCrypto = await getWebCrypto(), x5cCertsParsed = x5cCertsPEM.map(certPEM => new X509Certificate(certPEM)),
+        trustAnchorsParsed = trustAnchorsPEM.map(certPEM => {
+            try {
+                return new X509Certificate(certPEM);
+            } catch (err) {
+                throw new Error(`无法解析信任锚证书:\n${certPEM}`, { cause: err });
+            }
+        }), validTrustAnchors = [], anchorPEMSet = new Set(trustAnchorsParsed.map(a => a.toString()));
 
-    // 检查 x5c 中是否有过期或时间无效的证书
     for (let i = 0; i < x5cCertsParsed.length; i++) {
         const cert = x5cCertsParsed[i], certPEM = x5cCertsPEM[i];
-
         try {
             await assertCertNotRevoked(cert);
         } catch (_err) {
             throw new Error(`x5c 中发现已被吊销的证书:\n${certPEM}`);
         }
-
         try {
             assertCertIsWithinValidTimeWindow(cert.notBefore, cert.notAfter);
         } catch (_err) {
@@ -64,65 +77,46 @@ const validateCertificatePath = async (x5cCertsPEM, trustAnchorsPEM = []) => {
         }
     }
 
-    // 解析信任锚证书
-    const trustAnchorsParsed = trustAnchorsPEM.map((certPEM) => {
-        try {
-            return new X509Certificate(certPEM);
-        } catch (err) {
-            throw new Error(`无法解析信任锚证书:\n${certPEM}`, { cause: err });
-        }
-    }), validTrustAnchors = [];
-
-    // 过滤掉过期或时间无效的信任锚证书
+    let invalidFlag = false;
     for (let i = 0; i < trustAnchorsParsed.length; i++) {
         const cert = trustAnchorsParsed[i];
         try {
             await assertCertNotRevoked(cert);
-        } catch (_err) { continue; } // 继续处理其他证书
-        try {
             assertCertIsWithinValidTimeWindow(cert.notBefore, cert.notAfter);
-        } catch (_err) { continue; } // 继续处理其他证书
-        validTrustAnchors.push(cert);
+            validTrustAnchors.push(cert);
+        } catch (_err) { continue; }
     }
     if (validTrustAnchors.length === 0) throw new Error('没有可用于验证 x5c 的有效信任锚');
 
-    // 尝试用每个信任锚验证 x5c
-    let invalidSubjectAndIssuerError = false;
     for (const anchor of trustAnchorsParsed) {
         try {
-            const x5cWithTrustAnchor = x5cCertsParsed.concat([anchor]);
-            if (new Set(x5cWithTrustAnchor).size !== x5cWithTrustAnchor.length) {
+            const tail = x5cCertsParsed[x5cCertsParsed.length - 1],
+                x5cHasSelfSignedTail = x5cCertsParsed.length > 0 && isSelfSigned(tail);
+            let chainCerts;
+            if (x5cHasSelfSignedTail) {
+                if (!anchorPEMSet.has(tail.toString())) throw new InvalidSubjectAndIssuer();
+                chainCerts = x5cCertsParsed;
+            }
+            else chainCerts = x5cCertsParsed.concat([anchor]);
+
+            if (new Set(chainCerts.map(c => c.toString())).size !== chainCerts.length)
                 throw new Error('无效的证书路径:发现重复证书');
+
+            for (let i = 0; i < chainCerts.length - 1; i++) {
+                const subject = chainCerts[i], issuer = chainCerts[i + 1];
+                assertIssuerIsValidCA(issuer);
+                const ok = await subject.verify({ publicKey: issuer.publicKey, signatureOnly: true }, WebCrypto);
+                if (!ok) throw new InvalidSubjectAndIssuer();
             }
-
-            // 检查签名及 notBefore / notAfter
-            for (let i = 0; i < x5cWithTrustAnchor.length - 1; i++) {
-                const subject = x5cWithTrustAnchor[i], issuer = x5cWithTrustAnchor[i + 1],
-                    // 叶证书或中间证书:确保链中的下一个证书为其签名
-                    issuerSignedSubject = await subject.verify(
-                        { publicKey: issuer.publicKey, signatureOnly: true }, WebCrypto);
-
-                if (!issuerSignedSubject) throw new InvalidSubjectAndIssuer();
-                if (issuer.subject === issuer.issuer) {
-                    // 检测到根证书,确保它是自签名的
-                    const issuerSignedIssuer = await issuer.verify(
-                        { publicKey: issuer.publicKey, signatureOnly: true }, WebCrypto);
-                    if (!issuerSignedIssuer) throw new InvalidSubjectAndIssuer();
-                    break; // 遇到根证书后不再继续处理链中的后续证书
-                }
-            }
-
-            // 如果成功验证了一条路径,则无需继续尝试其他信任锚,同时清除之前信任锚产生的错误标记
-            invalidSubjectAndIssuerError = false;
+            invalidFlag = false;
             break;
         } catch (err) {
-            if (err instanceof InvalidSubjectAndIssuer) invalidSubjectAndIssuerError = true;
+            if (err instanceof InvalidSubjectAndIssuer) invalidFlag = true;
             else throw new Error('验证证书路径时发生意外错误', { cause: err });
         }
     }
 
-    // 尝试了多个信任锚,均未成功
-    if (invalidSubjectAndIssuerError) throw new InvalidSubjectAndIssuer();
+    if (invalidFlag) throw new InvalidSubjectAndIssuer();
     return true;
 };
 

@@ -1,5 +1,11 @@
 # 变更日志
 
+## [2.1.18] - 2026-12-29 00:00
+### 安全
+- 修复证书链校验绕过漏洞 (GHSA-6hxq-p678-4hr2):validateCertificatePath 此前未强制校验证书链是否链到受信任的根,也未校验颁发者的 CA 基本约束与 keyCertSign,攻击者可伪造自签证书链通过校验;现强制每个颁发者为合法 CA(cA=true 且 keyCertSign),且证书链必须链到配置的信任锚(未配置信任锚时保持原有跳过行为);
+### 修复
+- KeyUsage 解析兼容性:assertIssuerIsValidCA 判定 keyCertSign 时,兼容 @peculiar/asn1-x509 将 KeyUsage 解析为命名位串(如 ["crlSign","keyCertSign"])的情况,判定统一为 `ku.keyCertSign === true || JSON.stringify(ku).includes('keyCertSign')`,避免误拒合法 CA 证书链;
+
 ## [2.1.17] - 2026-11-21 20:53
 ### 变更
 - 本仓库地址中的用户名由 OpenFlun 改为 AtFlun,请注意!!!;
@@ -7,7 +13,3 @@
 ## [2.1.16] - 2026-11-13 20:33
 ### 更新
 - 依耐包更新;
-
-## [2.1.15] - 2026-11-12 22:13
-### 优化
-- 整体细节优化;
