@@ -1,0 +1,20 @@
+{
+  "vulnerabilities": [
+    {
+      "patched_versions": "2.1.18",
+      "vulnerable_version_range": "<= 2.1.17",
+      "package": {
+        "name": "@flun/webauthn-server",
+        "ecosystem": "npm"
+      }
+    }
+  ],
+  "credits": [
+    {
+      "login": "RXCommit",
+      "type": "reporter"
+    }
+  ],
+  "summary": "validateCertificatePath 信任锚校验绕过",
+  "description": "## 影响\n`validateCertificatePath` 在信任锚校验中存在缺陷，攻击者可构造伪造证书链绕过校验（受影响版本 `<= 2.1.17`）。\n\n## 修复\n`2.1.18` 已修复。\n\n## 致谢\n由 RXCommit 报告。"
+}

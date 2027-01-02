@@ -5,6 +5,14 @@ import { getWebCrypto } from './iso/getWebCrypto.js';
 import { isCertRevoked } from './isCertRevoked.js';
 
 /**
+ * 颁发者不是合法 CA 或 keyUsage 缺少 keyCertSign 时抛出的内部错误
+ */
+class InvalidIssuerCA extends Error {
+    constructor(message) {
+        super(message), this.name = 'InvalidIssuerCA';
+    }
+}
+/**
  * 证书链中颁发者无法为下一证书签名或根证书非自签名时抛出的内部错误
  * >查看定义:@see {@link InvalidSubjectAndIssuer}
  * @extends {Error}
@@ -29,7 +37,7 @@ const assertCertNotRevoked = async certificate => {
         throw new InvalidSubjectAndIssuer();
     }
     const tbs = parsed.tbsCertificate;
-    let ca = false, keyCertSign = false, pathLen = null;
+    let ca = false, keyCertSign = false, keyUsagePresent = false, pathLen = null;
     if (tbs.extensions) {
         for (const ext of tbs.extensions) {
             if (ext.extnID === id_ce_basicConstraints) {
@@ -39,17 +47,19 @@ const assertCertNotRevoked = async certificate => {
             }
             else if (ext.extnID === id_ce_keyUsage) {
                 const ku = AsnParser.parse(ext.extnValue, KeyUsage);
+                keyUsagePresent = true;
                 keyCertSign = !!ku && (ku.keyCertSign === true || JSON.stringify(ku).includes('keyCertSign'));
             }
         }
     }
-    if (!ca || !keyCertSign) throw new Error('颁发者不是合法 CA(需 cA=true 且 keyCertSign)');
+    if (!ca) throw new InvalidIssuerCA('颁发者不是合法 CA(cA=false)');
+    if (keyUsagePresent && !keyCertSign) throw new InvalidIssuerCA('颁发者 keyUsage 缺少 keyCertSign');
     if (pathLen !== null && typeof remainingDepth === 'number' && remainingDepth >
         pathLen) throw new Error('证书链超出 pathLenConstraint 限制');
 }, isSelfSigned = cert => cert.subject === cert.issuer;
 /**
  * 遍历 PEM 证书数组,确保它们形成正确的证书链
- * - 校验规则:每个颁发者必须是合法 CA(cA=true 且 keyCertSign),签名链必须链到配置的信任锚;
+ * - 校验规则:颁发者须为合法 CA(cA=true),存在 keyUsage 扩展时须含 keyCertSign,签名链须链到配置的信任锚;
  * >查看定义:@see {@link validateCertificatePath}
  *
  * @param {string[]} x5cCertsPEM - 待验证的 X.509 证书链(PEM 格式),通常是 `x5c.map(convertASN1toPEM)` 的结果
@@ -82,7 +92,7 @@ const validateCertificatePath = async (x5cCertsPEM, trustAnchorsPEM = []) => {
         }
     }
 
-    let invalidFlag = false;
+    let invalidFlag = false, lastIssuerError = null;
     for (let i = 0; i < trustAnchorsParsed.length; i++) {
         const cert = trustAnchorsParsed[i];
         try {
@@ -116,12 +126,13 @@ const validateCertificatePath = async (x5cCertsPEM, trustAnchorsPEM = []) => {
             invalidFlag = false;
             break;
         } catch (err) {
-            if (err instanceof InvalidSubjectAndIssuer) invalidFlag = true;
+            if (err instanceof InvalidSubjectAndIssuer || err instanceof InvalidIssuerCA)
+                invalidFlag = true, lastIssuerError = err;
             else throw new Error('验证证书路径时发生意外错误', { cause: err });
         }
     }
 
-    if (invalidFlag) throw new InvalidSubjectAndIssuer();
+    if (invalidFlag) throw lastIssuerError ?? new InvalidSubjectAndIssuer();
     return true;
 };
 
